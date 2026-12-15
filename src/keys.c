@@ -847,12 +847,18 @@ lock_healing(const char* jwkdir)
     /* Exclusive and blocking: the queued processes are connection
      * handlers whose only reason to be here is the broken store --
      * waiting for the winner to repair it and then reading the
-     * healed store is exactly what their request needs. */
-    if (flock(fd, LOCK_EX) == -1) {
-        fprintf(stderr, "Unable to lock the healing lock (%s): %s\n",
-                lockpath, strerror(errno));
-        close(fd);
-        return -1;
+     * healed store is exactly what their request needs. Retry on
+     * EINTR: bailing out here would fall back to the unlocked
+     * create_new_keys() while another process still holds the lock,
+     * re-introducing the concurrent key proliferation the lock
+     * exists to prevent. */
+    while (flock(fd, LOCK_EX) == -1) {
+        if (errno != EINTR) {
+            fprintf(stderr, "Unable to lock the healing lock (%s): %s\n",
+                    lockpath, strerror(errno));
+            close(fd);
+            return -1;
+        }
     }
     return fd;
 }

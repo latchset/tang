@@ -17,10 +17,60 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <jansson.h>
+#include <sys/wait.h>
+
+/* Fault injection for create_new_keys' rollback: the key paths are
+ * random thumbprints, so a save failure at a later key cannot be
+ * forced with pre-created files. keys.c's json_dump_file calls are
+ * rewritten to this wrapper (the same macro-stub pattern test-pqc.c.in
+ * uses for http_reply); the wrapper still performs the real saves
+ * until the injected failure point. With json_dump_fail_saved set,
+ * the failing call performs its real save too: it simulates a
+ * close-time failure after the last write, which leaves a complete,
+ * valid key on disk that json_dump_file() nonetheless reports as
+ * failed. */
+static int json_dump_fail_after = -1;
+static int json_dump_calls = 0;
+static int json_dump_fail_saved = 0;
+
+static int
+test_json_dump_file(const json_t* jwk, const char* path, size_t flags)
+{
+    int fail = json_dump_fail_after >= 0
+        && json_dump_calls++ >= json_dump_fail_after;
+    if (fail && !json_dump_fail_saved) {
+        return -1;
+    }
+    int ret = json_dump_file(jwk, path, flags);
+    return fail ? -1 : ret;
+}
+
+#define json_dump_file test_json_dump_file
 #include "keys.c"
+#undef json_dump_file
 #include "test-util.h"
 
 const char* jwkdir = "@testjwkdir@";
+
+static char*
+copy_fixture(void)
+{
+    char* tmpdir = create_tempdir();
+    if (!tmpdir)
+        return NULL;
+    char cmd[PATH_MAX * 2];
+    snprintf(cmd, sizeof(cmd),
+             "cp -a '%s'/*.jwk '%s'/ 2>/dev/null;"
+             " cp -a '%s'/.*.jwk '%s'/ 2>/dev/null;"
+             " cp -a '%s'/empty.jwk '%s'/ 2>/dev/null;"
+             " cp -a '%s'/invalid.jwk '%s'/ 2>/dev/null",
+             jwkdir, tmpdir, jwkdir, tmpdir,
+             jwkdir, tmpdir, jwkdir, tmpdir);
+    if (system(cmd) == -1)
+        fprintf(stderr, "Warning: failed to copy fixture files\n");
+    return tmpdir;
+}
 
 struct thp_result {
     const char* thp;
@@ -89,7 +139,7 @@ test_create_new_keys(void)
     ASSERT(newdir);
     __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(newdir);
     ASSERT(tki);
-    ASSERT(tki->m_keys_count == 2);
+    ASSERT(tki->m_keys_count >= 2);
 
     /* Make sure keys have proper permissions. */
     verify_keys_permissions(newdir);
@@ -97,6 +147,148 @@ test_create_new_keys(void)
     remove_tempdir(newdir);
 }
 
+/* When the generated key cannot be saved, create_new_keys() must fail
+ * instead of leaving a partially created key store, and it must restore
+ * the original umask on the way out. */
+static void
+test_create_new_keys_save_failure(void)
+{
+    __attribute__((cleanup(cleanup_str))) char* tmpdir = create_tempdir();
+    ASSERT(tmpdir);
+
+    /* The target directory does not exist, so saving the key fails. */
+    char missing_dir[PATH_MAX];
+    snprintf(missing_dir, PATH_MAX, "%s/missing", tmpdir);
+
+    mode_t old_umask = umask(0022);
+    ASSERT_WITH_MSG(create_new_keys(missing_dir) == 0,
+                    "create_new_keys must fail when the key cannot be saved");
+    ASSERT_WITH_MSG(umask(old_umask) == 0022,
+                    "create_new_keys must restore the umask on failure");
+
+    remove_tempdir(tmpdir);
+}
+
+/* Number of entries in @dirpath besides "." and "..", or -1 when it
+ * cannot be opened. */
+static int
+count_dir_files(const char* dirpath)
+{
+    DIR* dir = opendir(dirpath);
+    if (!dir) {
+        return -1;
+    }
+    int files = 0;
+    struct dirent* d;
+    while ((d = readdir(dir)) != NULL) {
+        if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0) {
+            continue;
+        }
+        files++;
+    }
+    closedir(dir);
+    return files;
+}
+
+/* Number of entries in @dirpath whose name ends in @suffix, or -1
+ * when it cannot be opened. */
+static int
+count_dir_files_with_suffix(const char* dirpath, const char* suffix)
+{
+    DIR* dir = opendir(dirpath);
+    if (!dir) {
+        return -1;
+    }
+    int files = 0;
+    struct dirent* d;
+    size_t suffix_len = strlen(suffix);
+    while ((d = readdir(dir)) != NULL) {
+        size_t name_len = strlen(d->d_name);
+        if (name_len >= suffix_len
+                && strcmp(&d->d_name[name_len - suffix_len], suffix) == 0) {
+            files++;
+        }
+    }
+    closedir(dir);
+    return files;
+}
+
+/* The rollback must remove the keys written before a later one fails:
+ * a partial key set left behind would look like a populated keydir to
+ * the regeneration trigger and wedge the store. The save failure is
+ * injected at the write step (see test_json_dump_file above), since
+ * key paths are random thumbprints. */
+static void
+test_create_new_keys_rollback(void)
+{
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    mode_t old_umask = umask(0022);
+    /* Fail on the second save (ECMR): ES512 is written and must be
+     * unlinked again. Both are mandatory keys, so the failure point
+     * does not depend on jose's ML-KEM support. */
+    json_dump_calls = 0;
+    json_dump_fail_after = 1;
+    int ret = create_new_keys(newdir);
+    json_dump_fail_after = -1;
+    ASSERT(ret == 0);
+    ASSERT_WITH_MSG(umask(old_umask) == 0022,
+                    "create_new_keys must restore the umask on failure");
+
+    /* Nothing was left behind. */
+    int files = count_dir_files(newdir);
+    ASSERT_WITH_MSG(files == 0, "rollback left %d file(s) behind", files);
+
+    /* The empty keydir means the next read_keys retries the
+     * generation instead of wedging. */
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count >= 2);
+
+    remove_tempdir(newdir);
+}
+
+/* A close-time failure after the last write leaves a complete, valid
+ * key on disk that json_dump_file() nonetheless reports as failed:
+ * the rollback must unlink that one too. With the path recorded only
+ * after a successful dump, the key would stay behind unrecorded, a
+ * stray staged file in the key directory. */
+static void
+test_create_new_keys_rollback_complete_file(void)
+{
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    mode_t old_umask = umask(0022);
+    /* Fail on the second save (ECMR), performing the real save
+     * first: the file is complete on disk when the failure is
+     * reported. */
+    json_dump_calls = 0;
+    json_dump_fail_after = 1;
+    json_dump_fail_saved = 1;
+    int ret = create_new_keys(newdir);
+    json_dump_fail_after = -1;
+    json_dump_fail_saved = 0;
+    ASSERT(ret == 0);
+    ASSERT_WITH_MSG(umask(old_umask) == 0022,
+                    "create_new_keys must restore the umask on failure");
+
+    /* Nothing was left behind, the complete-but-failed key
+     * included. */
+    int files = count_dir_files(newdir);
+    ASSERT_WITH_MSG(files == 0, "rollback left %d file(s) behind", files);
+
+    /* The empty keydir means the next read_keys retries the
+     * generation instead of wedging. */
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count >= 2);
+
+    remove_tempdir(newdir);
+}
 
 static void
 test_is_hash(void)
@@ -122,6 +314,29 @@ test_is_hash(void)
         ASSERT_WITH_MSG(ret == test_data[i].expected, "i = %d, alg = %s", i, test_data[i].data);
     };
 
+}
+
+static void
+test_is_valid_kem_alg(void)
+{
+    const struct test_result_int test_data[] = {
+        {NULL, 0},
+        {"", 0},
+        {"ECMR", 0},
+        {"ES512", 0},
+        {"ML-DSA-65", 0},
+        {"ML-KEM-", 0},
+        {"ML-KEM-512x", 0},
+        {"ml-kem-768", 0},
+        {KEM_ALG_512, 1},
+        {KEM_ALG_768, 1},
+        {KEM_ALG_1024, 1}
+    };
+
+    for (int i = 0, len = ARRAY_COUNT(test_data); i < len; i++) {
+        int ret = is_valid_kem_alg(test_data[i].data);
+        ASSERT_WITH_MSG(ret == test_data[i].expected, "i = %d, alg = %s", i, test_data[i].data);
+    }
 }
 
 static void
@@ -170,7 +385,13 @@ test_find_jws(void)
         {"XXXXXXXXXXXXXXXXXX", 0}
     };
 
-    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(jwkdir);
+    __attribute__((cleanup(cleanup_str))) char* tmpdir = copy_fixture();
+    ASSERT(tmpdir);
+
+    /* Passing NULL tki must fail cleanly. */
+    ASSERT(find_jws(NULL, "foo") == NULL);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(tmpdir);
     for (int i = 0, len = ARRAY_COUNT(test_data); i < len; i++) {
         json_auto_t* jws = find_jws(tki, test_data[i].thp);
         ASSERT_WITH_MSG(!!jws == test_data[i].valid, "i = %d, thp = %s", i, test_data[i].thp);
@@ -219,6 +440,7 @@ test_find_jws(void)
             ASSERT_WITH_MSG(jose_jws_ver(NULL, jws, NULL, sign, 1), "i = %d, hash = %s, key idx = %d, thp = %s", i, hashes[i], idx, thp);
         }
     }
+    remove_tempdir(tmpdir);
 }
 
 static void
@@ -242,7 +464,9 @@ test_find_jwk(void)
         {"XXXXXXXXXXXXXXXXXX", 0},
     };
 
-    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(jwkdir);
+    __attribute__((cleanup(cleanup_str))) char* tmpdir = copy_fixture();
+    ASSERT(tmpdir);
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(tmpdir);
 
     for (int i = 0, len = ARRAY_COUNT(test_data); i < len; i++) {
         json_auto_t* tjwk = find_jwk(tki, test_data[i].thp);
@@ -266,7 +490,7 @@ test_find_jwk(void)
 
     for (int i = 0; hashes[i]; i++) {
         json_array_foreach(keys, idx, jwk) {
-            if (!jwk_valid_for_deriving_keys(jwk)) {
+            if (!jwk_valid_for_ecmr_recovery(jwk)) {
                 continue;
             }
             __attribute__((cleanup(cleanup_str))) char* thp = jwk_thumbprint(jwk, hashes[i]);
@@ -274,20 +498,32 @@ test_find_jwk(void)
             ASSERT_WITH_MSG(tjwk, "i = %d, hash = %s, key idx = %d, thp = %s", i, hashes[i], idx, thp);
         }
     }
+    remove_tempdir(tmpdir);
 }
 
 static void
 test_read_keys(void)
 {
-    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(jwkdir);
+    __attribute__((cleanup(cleanup_str))) char* tmpdir = copy_fixture();
+    ASSERT(tmpdir);
+
+    /* Files without the .jwk extension must be ignored by the key store. */
+    char ignored_path[PATH_MAX];
+    snprintf(ignored_path, PATH_MAX, "%s/README", tmpdir);
+    FILE* ignored = fopen(ignored_path, "w");
+    ASSERT_WITH_MSG(ignored, "path = %s", ignored_path);
+    ASSERT(fputs("not a key\n", ignored) >= 0);
+    ASSERT(fclose(ignored) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki = read_keys(tmpdir);
     ASSERT(tki);
 
     /*
-     * Keys in tests/keys:
-     * - .uZ0s8YTXcGcuWduWWBSiR2OjOVg.jwk
-     * - .r4E2wG1u_YyKUo0N0rIK7jJF5Xg.jwk
-     * - qgmqJSo6AEEuVQY7zVlklqdTMqY.jwk
-     * - -bWkGaJi0Zdvxaj4DCp28umLcRA.jwk
+     * Original keys in tests/keys:
+     * - .uZ0s8YTXcGcuWduWWBSiR2OjOVg.jwk  (rotated)
+     * - .r4E2wG1u_YyKUo0N0rIK7jJF5Xg.jwk  (rotated)
+     * - qgmqJSo6AEEuVQY7zVlklqdTMqY.jwk   (active)
+     * - -bWkGaJi0Zdvxaj4DCp28umLcRA.jwk    (active)
      */
     ASSERT(tki->m_keys_count == 2);
     ASSERT(tki->m_rotated_keys_count == 2);
@@ -297,6 +533,1383 @@ test_read_keys(void)
     const char* invalid_jwkdir = "foobar";
     __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki2 = read_keys(invalid_jwkdir);
     ASSERT(tki2 == NULL);
+
+    remove_tempdir(tmpdir);
+}
+
+static void
+test_cleanup_null(void)
+{
+    free_tang_keys_info(NULL);
+    cleanup_tang_keys_info(NULL);
+    struct tang_keys_info* null_tki = NULL;
+    cleanup_tang_keys_info(&null_tki);
+}
+
+static void
+test_jwk_sign_null_inputs(void)
+{
+    ASSERT(jwk_sign(NULL, NULL) == NULL);
+
+    json_auto_t* arr = json_array();
+    ASSERT(jwk_sign(arr, NULL) == NULL);
+    ASSERT(jwk_sign(NULL, arr) == NULL);
+
+    json_auto_t* obj = json_object();
+    ASSERT(jwk_sign(obj, arr) == NULL);
+    ASSERT(jwk_sign(arr, obj) == NULL);
+}
+
+/* jwk_sign() must fail cleanly when none of the provided keys can sign. */
+static void
+test_jwk_sign_no_signing_key(void)
+{
+    json_auto_t* payload = json_array();
+    ASSERT(payload);
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    ASSERT(json_array_append(payload, sig) == 0);
+
+    json_auto_t* sig_keys = json_array();
+    ASSERT(sig_keys);
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    ASSERT(json_array_append(sig_keys, exc) == 0);
+
+    ASSERT_WITH_MSG(jwk_sign(payload, sig_keys) == NULL,
+                    "jwk_sign must fail when no key can sign");
+}
+
+static void
+test_read_keys_with_kem(void)
+{
+    const char* kem_algs[] = {"ML-KEM-512", "ML-KEM-768", "ML-KEM-1024", NULL};
+    int kem_count = 0;
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    __attribute__((cleanup(cleanup_str))) char* sig_thp = jwk_thumbprint(sig, "S256");
+    ASSERT(sig_thp);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/%s.jwk", newdir, sig_thp);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp = jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    for (int i = 0; kem_algs[i]; i++) {
+        json_auto_t* kem = jwk_generate(kem_algs[i]);
+        if (!kem) {
+            fprintf(stderr, "Skipping %s (not supported)\n", kem_algs[i]);
+            continue;
+        }
+        __attribute__((cleanup(cleanup_str))) char* kem_thp =
+            jwk_thumbprint(kem, "S256");
+        ASSERT(kem_thp);
+        char kem_path[PATH_MAX];
+        snprintf(kem_path, PATH_MAX, "%s/%s.jwk", newdir, kem_thp);
+        ASSERT(json_dump_file(kem, kem_path, 0) == 0);
+        kem_count++;
+    }
+
+    if (kem_count == 0) {
+        fprintf(stderr, "Skipping KEM tests (no ML-KEM variant supported)\n");
+        remove_tempdir(newdir);
+        umask(old_umask);
+        return;
+    }
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count == (size_t)(2 + kem_count));
+    ASSERT(tki->m_has_pqc == 1);
+    ASSERT(json_array_size(tki->m_kem_payload) == (size_t)kem_count);
+    ASSERT(json_array_size(tki->m_payload) == 2);
+
+    /* Verify each KEM key has a distinct ML-KEM algorithm. */
+    size_t idx;
+    json_t* jwk;
+    const char* seen[3] = {NULL, NULL, NULL};
+    int seen_count = 0;
+    json_array_foreach(tki->m_kem_payload, idx, jwk) {
+        const char* alg = json_string_value(json_object_get(jwk, "alg"));
+        ASSERT(alg);
+        ASSERT(strncmp(alg, "ML-KEM-", 7) == 0);
+        for (int j = 0; j < seen_count; j++) {
+            ASSERT_WITH_MSG(strcmp(seen[j], alg) != 0,
+                "Duplicate KEM alg: %s", alg);
+        }
+        ASSERT(seen_count < 3);
+        seen[seen_count++] = alg;
+    }
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+static void
+test_create_new_keys_kem_variants(void)
+{
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count >= 2);
+
+    if (!tki->m_has_pqc) {
+        fprintf(stderr, "No PQC support, skipping KEM variant test\n");
+        remove_tempdir(newdir);
+        return;
+    }
+
+    ASSERT(json_array_size(tki->m_kem_payload) >= 1);
+
+    size_t idx;
+    json_t* jwk;
+    const char* seen[3] = {NULL, NULL, NULL};
+    int seen_count = 0;
+    json_array_foreach(tki->m_kem_payload, idx, jwk) {
+        const char* alg = json_string_value(json_object_get(jwk, "alg"));
+        ASSERT(alg);
+        ASSERT(strncmp(alg, "ML-KEM-", 7) == 0);
+        for (int j = 0; j < seen_count; j++) {
+            ASSERT_WITH_MSG(strcmp(seen[j], alg) != 0,
+                "Duplicate KEM alg: %s", alg);
+        }
+        ASSERT(seen_count < 3);
+        seen[seen_count++] = alg;
+    }
+
+    verify_keys_permissions(newdir);
+    remove_tempdir(newdir);
+}
+
+static void
+test_jwk_thumbprint_edge_cases(void)
+{
+    ASSERT(jwk_thumbprint(NULL, "S256") == NULL);
+
+    json_auto_t *jwk = jwk_generate("ES512");
+    ASSERT(jwk);
+
+    ASSERT(jwk_thumbprint(jwk, NULL) == NULL);
+    ASSERT(jwk_thumbprint(jwk, "") == NULL);
+    ASSERT(jwk_thumbprint(jwk, "INVALID") == NULL);
+
+    const char **hashes = supported_hashes();
+    for (int i = 0; hashes[i]; i++) {
+        __attribute__((cleanup(cleanup_str))) char *thp =
+            jwk_thumbprint(jwk, hashes[i]);
+        ASSERT_WITH_MSG(thp, "hash = %s", hashes[i]);
+        ASSERT(strlen(thp) > 0);
+    }
+}
+
+/* A JWK missing its thumbprint members (here an EC key without x/y)
+ * parses fine, so load_keys accepts it and it reaches find_by_thp in
+ * production. jose_jwk_thp_buf signals failure with SIZE_MAX, which
+ * is truthy: the != dlen comparison is what catches it, and without
+ * it the uninitialized digest buffer would be base64-encoded into a
+ * garbage thumbprint. */
+static void
+test_jwk_thumbprint_missing_members(void)
+{
+    json_auto_t* ec = json_pack("{s:s, s:s}", "kty", "EC", "crv", "P-521");
+    ASSERT(ec);
+    ASSERT_WITH_MSG(jwk_thumbprint(ec, "S256") == NULL,
+                    "an EC key without x/y has no thumbprint");
+
+    /* The same JWK in the store must not break key lookups: the
+     * failing thumbprint is skipped and good keys are still found. */
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    /* A complete deriving key: without it, the broken key below would
+     * count as "no usable deriving key" and the healing trigger would
+     * regenerate a full key set, which is not what this test is
+     * about. */
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    json_auto_t* broken = json_pack("{s:s, s:s, s:[s]}",
+                                    "kty", "EC", "crv", "P-521",
+                                    "key_ops", "deriveKey");
+    ASSERT(broken);
+    char broken_path[PATH_MAX];
+    snprintf(broken_path, PATH_MAX, "%s/broken.jwk", newdir);
+    ASSERT(json_dump_file(broken, broken_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count == 3);
+    ASSERT(find_jwk(tki, "nonexistent-thumbprint") == NULL);
+
+    __attribute__((cleanup(cleanup_str))) char* sig_thp =
+        jwk_thumbprint(sig, "S256");
+    ASSERT(sig_thp);
+    json_auto_t* found = find_jwk(tki, sig_thp);
+    ASSERT_WITH_MSG(found && json_equal(found, sig),
+                    "the good key must still be found");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A partially-populated store -- what an interrupted auto-generation
+ * leaves behind -- must not wedge the server: with signing keys but
+ * no deriving key, the advertisement looks healthy yet no client
+ * could ever recover. read_keys treats it like an empty store and
+ * regenerates; a second run against the healed store must be stable,
+ * with no further regeneration. */
+static void
+test_read_keys_partial_store_regenerates(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    /* First run: the missing deriving key triggers a regeneration. */
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT_WITH_MSG(tki->m_keys_count >= 2,
+                    "the deriving key must be regenerated, got %zu keys",
+                    tki->m_keys_count);
+
+    size_t idx;
+    json_t* jwk;
+    int has_deriving = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        if (jwk_valid_for_ecmr_recovery(jwk)) {
+            has_deriving = 1;
+            break;
+        }
+    }
+    ASSERT_WITH_MSG(has_deriving,
+                    "no deriving key in the regenerated payload");
+
+    /* Second run: stable, no further regeneration. */
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki2 =
+        read_keys(newdir);
+    ASSERT(tki2);
+    ASSERT_WITH_MSG(tki2->m_keys_count == tki->m_keys_count,
+                    "second read_keys regenerated again: %zu vs %zu",
+                    tki2->m_keys_count, tki->m_keys_count);
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* tangd runs one process per connection, so when several requests hit
+ * a store that trips the healing condition, every process sees the
+ * same snapshot and -- without mutual exclusion -- writes a full key
+ * set of its own. The file names are thumbprints of independently
+ * generated keys, so the racing sets do not collide: the store only
+ * proliferates, and anonymous traffic alone grows the key set and the
+ * advertisement. The healing lock must make exactly one racer
+ * generate; the others queue behind it, re-read the store under the
+ * lock, and find it healed. */
+static void
+test_read_keys_concurrent_healing(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    /* A signing key without a deriving key: exactly the store that
+     * trips the healing condition, like the ES512-only store of the
+     * field report. */
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    /* One full key set, generated aside, tells the test how many
+     * files a single healing adds on this jose: the ML-KEM variants
+     * are optional and depend on its support. */
+    __attribute__((cleanup(cleanup_str))) char* scratch = create_tempdir();
+    ASSERT(scratch);
+    ASSERT(create_new_keys(scratch));
+    int set_size = count_dir_files_with_suffix(scratch, ".jwk");
+    ASSERT_WITH_MSG(set_size >= 2,
+                    "a full key set has at least 2 keys, got %d", set_size);
+    /* No staging file was left behind. */
+    ASSERT(count_dir_files(scratch) == set_size);
+
+    /* The racers start together behind a pipe barrier, so they all
+     * observe the unhealed snapshot instead of trailing behind the
+     * winner's repair. Each one is what a tangd connection process
+     * is: a single read of the key store. */
+    enum { RACERS = 8 };
+    int barrier[2];
+    ASSERT(pipe(barrier) == 0);
+    pid_t racer[RACERS];
+    for (int i = 0; i < RACERS; i++) {
+        racer[i] = fork();
+        ASSERT_WITH_MSG(racer[i] >= 0, "fork %d failed", i);
+        if (racer[i] == 0) {
+            char release;
+            close(barrier[1]);
+            ssize_t received = read(barrier[0], &release, 1);
+            close(barrier[0]);
+            if (received != 1) {
+                _exit(2);
+            }
+            struct tang_keys_info* tki = read_keys(newdir);
+            int ok = tki && tki->m_keys_count >= 2;
+            free_tang_keys_info(tki);
+            _exit(ok ? 0 : 1);
+        }
+    }
+    close(barrier[0]);
+    for (int i = 0; i < RACERS; i++) {
+        ASSERT(write(barrier[1], "x", 1) == 1);
+    }
+    close(barrier[1]);
+
+    for (int i = 0; i < RACERS; i++) {
+        int status = 0;
+        ASSERT_WITH_MSG(waitpid(racer[i], &status, 0) == racer[i],
+                        "waiting for racer %d failed", i);
+        ASSERT_WITH_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                        "racer %d did not read a usable key store", i);
+    }
+
+    /* Exactly one key set was added to the store. */
+    int keys = count_dir_files_with_suffix(newdir, ".jwk");
+    ASSERT_WITH_MSG(keys == 1 + set_size,
+                    "concurrent healing left %d keys behind; expected the "
+                    "original one plus a single new key set of %d",
+                    keys, set_size);
+    /* Nothing else either: proliferated key sets and leftover
+     * staging files would show up here, next to the healing lock. */
+    int files = count_dir_files(newdir);
+    ASSERT_WITH_MSG(files == 1 + set_size + 1,
+                    "concurrent healing left %d files behind; expected the "
+                    "original key, one new key set of %d files, and the "
+                    "healing lock", files, set_size);
+
+    remove_tempdir(newdir);
+    remove_tempdir(scratch);
+    umask(old_umask);
+}
+
+/* A public-only ECMR key (e.g. the output of "jose jwk pub", which
+ * preserves key_ops) must not be advertised: clients would bind to
+ * it, since encapsulation only needs crv/x/y, but every later /rec
+ * needs the private half and could only fail with 403. With a
+ * complete deriving key present the store is fine, so no healing is
+ * expected either. */
+static void
+test_read_keys_public_only_exc_not_advertised(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    json_auto_t* pub_only = jwk_generate("ECMR");
+    ASSERT(pub_only);
+    json_object_del(pub_only, "d");
+    __attribute__((cleanup(cleanup_str))) char* pub_only_thp =
+        jwk_thumbprint(pub_only, "S256");
+    ASSERT(pub_only_thp);
+    char pub_only_path[PATH_MAX];
+    snprintf(pub_only_path, PATH_MAX, "%s/%s.jwk", newdir, pub_only_thp);
+    ASSERT(json_dump_file(pub_only, pub_only_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    /* The complete deriving key keeps the healing trigger quiet. */
+    ASSERT(tki->m_keys_count == 3);
+
+    size_t idx;
+    json_t* jwk;
+    int has_complete_exc = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, pub_only_thp) != 0,
+                        "public-only ECMR key advertised in the payload");
+        if (thp && strcmp(thp, exc_thp) == 0) {
+            has_complete_exc = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_complete_exc,
+                    "complete ECMR key missing from the payload");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* The same store without a complete deriving key: the healing trigger
+ * counts usable deriving keys only, so a public-only ECMR key no
+ * longer masks a store that cannot serve recovery, and read_keys
+ * repairs it. */
+static void
+test_read_keys_public_only_exc_heals(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* pub_only = jwk_generate("ECMR");
+    ASSERT(pub_only);
+    json_object_del(pub_only, "d");
+    __attribute__((cleanup(cleanup_str))) char* pub_only_thp =
+        jwk_thumbprint(pub_only, "S256");
+    ASSERT(pub_only_thp);
+    char pub_only_path[PATH_MAX];
+    snprintf(pub_only_path, PATH_MAX, "%s/pubonly.jwk", newdir);
+    ASSERT(json_dump_file(pub_only, pub_only_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "read_keys must heal the store, not fail");
+    /* The regenerated full key set was added alongside. */
+    ASSERT_WITH_MSG(tki->m_keys_count >= 4,
+                    "store not healed: %zu keys", tki->m_keys_count);
+
+    size_t idx;
+    json_t* jwk;
+    int has_deriving = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, pub_only_thp) != 0,
+                        "public-only ECMR key advertised in the payload");
+        if (jwk_valid_for_ecmr_recovery(jwk)) {
+            has_deriving = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_deriving,
+                    "healed store has no usable deriving key");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A hand-edited ECMR key with its alg removed -- key_ops and d kept,
+ * so the permission and material checks alone would admit it -- must
+ * not be advertised: /rec and /rec-kem require alg ECMR, so clients
+ * binding to it could never recover. With a complete ECMR key present
+ * the store is fine, so no healing is expected either. */
+static void
+test_read_keys_alg_removed_exc_not_advertised(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    json_auto_t* no_alg = jwk_generate("ECMR");
+    ASSERT(no_alg);
+    json_object_del(no_alg, "alg");
+    __attribute__((cleanup(cleanup_str))) char* no_alg_thp =
+        jwk_thumbprint(no_alg, "S256");
+    ASSERT(no_alg_thp);
+    char no_alg_path[PATH_MAX];
+    snprintf(no_alg_path, PATH_MAX, "%s/%s.jwk", newdir, no_alg_thp);
+    ASSERT(json_dump_file(no_alg, no_alg_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    /* The complete ECMR key keeps the healing trigger quiet. */
+    ASSERT(tki->m_keys_count == 3);
+
+    size_t idx;
+    json_t* jwk;
+    int has_complete_exc = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, no_alg_thp) != 0,
+                        "ECMR key without alg advertised in the payload");
+        if (thp && strcmp(thp, exc_thp) == 0) {
+            has_complete_exc = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_complete_exc,
+                    "complete ECMR key missing from the payload");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* The same store without a complete ECMR key: the healing trigger
+ * counts keys the shared recovery predicate accepts, so an alg-less
+ * key no longer masks a store that cannot serve recovery, and
+ * read_keys repairs it. */
+static void
+test_read_keys_alg_removed_exc_heals(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* no_alg = jwk_generate("ECMR");
+    ASSERT(no_alg);
+    json_object_del(no_alg, "alg");
+    __attribute__((cleanup(cleanup_str))) char* no_alg_thp =
+        jwk_thumbprint(no_alg, "S256");
+    ASSERT(no_alg_thp);
+    char no_alg_path[PATH_MAX];
+    snprintf(no_alg_path, PATH_MAX, "%s/noalg.jwk", newdir);
+    ASSERT(json_dump_file(no_alg, no_alg_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "read_keys must heal the store, not fail");
+    /* The regenerated full key set was added alongside. */
+    ASSERT_WITH_MSG(tki->m_keys_count >= 4,
+                    "store not healed: %zu keys", tki->m_keys_count);
+
+    size_t idx;
+    json_t* jwk;
+    int has_ecmr_recovery = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, no_alg_thp) != 0,
+                        "ECMR key without alg advertised in the payload");
+        if (jwk_valid_for_ecmr_recovery(jwk)) {
+            has_ecmr_recovery = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_ecmr_recovery,
+                    "healed store has no usable ECMR recovery key");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* An ECMR key that looks like a signer -- key_ops carrying sign or
+ * verify next to deriveKey -- must not be published as an exchange
+ * key: jose_jwk_pub strips sign but keeps verify, so the
+ * advertisement would carry a verify key nothing signs with, and
+ * jose jws ver -a refuses the whole advertisement when a verify key
+ * has no matching signature. Every new binding would fail client
+ * side while the server keeps looking healthy. The keys still pass
+ * the shared recovery predicate, so recovery keeps serving them and
+ * the healing trigger stays quiet: only publication is refused. */
+static void
+test_read_keys_signer_looking_exc_not_advertised(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    /* kty EC, alg ECMR, key_ops [deriveKey, sign, verify]: passes
+     * the sign+verify permission check, fails the signature probe
+     * (no signature algorithm can be inferred for ECMR), and passes
+     * the recovery predicate. */
+    json_auto_t* signer_looking = jwk_generate("ECMR");
+    ASSERT(signer_looking);
+    ASSERT(json_object_set_new(signer_looking, "key_ops",
+                               json_pack("[s,s,s]", "deriveKey",
+                                         "sign", "verify")) == 0);
+    __attribute__((cleanup(cleanup_str))) char* signer_looking_thp =
+        jwk_thumbprint(signer_looking, "S256");
+    ASSERT(signer_looking_thp);
+    char signer_looking_path[PATH_MAX];
+    snprintf(signer_looking_path, PATH_MAX, "%s/%s.jwk", newdir,
+             signer_looking_thp);
+    ASSERT(json_dump_file(signer_looking, signer_looking_path, 0) == 0);
+
+    /* key_ops [deriveKey, verify]: no sign at all, but the
+     * advertisement would still carry a verify key nothing signs
+     * with. */
+    json_auto_t* verify_looking = jwk_generate("ECMR");
+    ASSERT(verify_looking);
+    ASSERT(json_object_set_new(verify_looking, "key_ops",
+                               json_pack("[s,s]", "deriveKey",
+                                         "verify")) == 0);
+    __attribute__((cleanup(cleanup_str))) char* verify_looking_thp =
+        jwk_thumbprint(verify_looking, "S256");
+    ASSERT(verify_looking_thp);
+    char verify_looking_path[PATH_MAX];
+    snprintf(verify_looking_path, PATH_MAX, "%s/%s.jwk", newdir,
+             verify_looking_thp);
+    ASSERT(json_dump_file(verify_looking, verify_looking_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "a usable signer must keep the store alive");
+    /* The rogue keys count as deriving keys, so the healing trigger
+     * stays quiet and no new key set is generated. */
+    ASSERT(tki->m_keys_count == 4);
+
+    size_t idx;
+    json_t* jwk;
+    int has_complete_exc = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, signer_looking_thp) != 0,
+                        "ECMR key with sign/verify permissions advertised "
+                        "in the payload");
+        ASSERT_WITH_MSG(thp && strcmp(thp, verify_looking_thp) != 0,
+                        "ECMR key with verify permission advertised in "
+                        "the payload");
+        if (thp && strcmp(thp, exc_thp) == 0) {
+            has_complete_exc = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_complete_exc,
+                    "complete ECMR key missing from the payload");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* An ECMR key whose private member does not work against its public
+ * ones -- here "d" truncated, and "d" swapped from another key; jose
+ * refuses the exchange for both -- must not be advertised: clients
+ * would bind to it, since encapsulation only needs crv/x/y, and
+ * every recovery could only fail. The keys still count for nothing
+ * else either: the healing trigger stays quiet only because the
+ * healthy deriving key is present. */
+static void
+test_read_keys_mismatched_d_exc_not_advertised(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    /* A truncated private member: still a non-empty string, so the
+     * material check alone cannot catch it. */
+    json_auto_t* truncated = jwk_generate("ECMR");
+    ASSERT(truncated);
+    json_t* d = json_object_get(truncated, "d");
+    ASSERT(d);
+    char short_d[17];
+    snprintf(short_d, sizeof(short_d), "%.16s", json_string_value(d));
+    ASSERT(json_string_set(d, short_d) == 0);
+    __attribute__((cleanup(cleanup_str))) char* truncated_thp =
+        jwk_thumbprint(truncated, "S256");
+    ASSERT(truncated_thp);
+    char truncated_path[PATH_MAX];
+    snprintf(truncated_path, PATH_MAX, "%s/%s.jwk", newdir, truncated_thp);
+    ASSERT(json_dump_file(truncated, truncated_path, 0) == 0);
+
+    /* A private member swapped from another key: a perfectly valid
+     * scalar that belongs to a different public key. */
+    json_auto_t* swapped_a = jwk_generate("ECMR");
+    json_auto_t* swapped_b = jwk_generate("ECMR");
+    ASSERT(swapped_a && swapped_b);
+    json_t* d_a = json_incref(json_object_get(swapped_a, "d"));
+    json_t* d_b = json_incref(json_object_get(swapped_b, "d"));
+    ASSERT(d_a && d_b);
+    ASSERT(json_object_set(swapped_a, "d", d_b) == 0);
+    ASSERT(json_object_set(swapped_b, "d", d_a) == 0);
+    json_decref(d_a);
+    json_decref(d_b);
+    __attribute__((cleanup(cleanup_str))) char* swapped_thp =
+        jwk_thumbprint(swapped_a, "S256");
+    ASSERT(swapped_thp);
+    char swapped_path[PATH_MAX];
+    snprintf(swapped_path, PATH_MAX, "%s/%s.jwk", newdir, swapped_thp);
+    ASSERT(json_dump_file(swapped_a, swapped_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "a healthy deriving key must keep the store alive");
+    ASSERT(tki->m_keys_count == 4);
+
+    size_t idx;
+    json_t* jwk;
+    int has_complete_exc = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, truncated_thp) != 0,
+                        "ECMR key with a truncated d advertised in the "
+                        "payload");
+        ASSERT_WITH_MSG(thp && strcmp(thp, swapped_thp) != 0,
+                        "ECMR key with a swapped d advertised in the "
+                        "payload");
+        if (thp && strcmp(thp, exc_thp) == 0) {
+            has_complete_exc = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_complete_exc,
+                    "complete ECMR key missing from the payload");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* The same corrupt private member as the only deriving key: the
+ * pairwise probe keeps it from counting as one, so the healing
+ * trigger repairs the store instead of leaving a server that
+ * advertises nothing recoverable. */
+static void
+test_read_keys_corrupt_d_exc_heals(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* corrupt = jwk_generate("ECMR");
+    ASSERT(corrupt);
+    json_t* d = json_object_get(corrupt, "d");
+    ASSERT(d);
+    char short_d[17];
+    snprintf(short_d, sizeof(short_d), "%.16s", json_string_value(d));
+    ASSERT(json_string_set(d, short_d) == 0);
+    __attribute__((cleanup(cleanup_str))) char* corrupt_thp =
+        jwk_thumbprint(corrupt, "S256");
+    ASSERT(corrupt_thp);
+    char corrupt_path[PATH_MAX];
+    snprintf(corrupt_path, PATH_MAX, "%s/%s.jwk", newdir, corrupt_thp);
+    ASSERT(json_dump_file(corrupt, corrupt_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "read_keys must heal the store, not fail");
+    /* The regenerated full key set was added alongside. */
+    ASSERT_WITH_MSG(tki->m_keys_count >= 4,
+                    "store not healed: %zu keys", tki->m_keys_count);
+
+    size_t idx;
+    json_t* jwk;
+    int has_ecmr_recovery = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, corrupt_thp) != 0,
+                        "ECMR key with a corrupt d advertised in the "
+                        "payload");
+        if (jwk_valid_for_ecmr_recovery(jwk)) {
+            has_ecmr_recovery = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_ecmr_recovery,
+                    "healed store has no usable ECMR recovery key");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+static void
+test_prepare_payload_and_sign_null(void)
+{
+    ASSERT(prepare_payload_and_sign(NULL) == 0);
+}
+
+/* Regression test: AKP keys must never fall through to the classical
+ * payload or the signing set, whatever their alg or key_ops are.
+ * RFC 9864 puts ML-DSA in the same kty as ML-KEM, so an operator
+ * dropping an AKP signature key (or any AKP key jose cannot classify)
+ * into JWKDIR must not break advertisement. */
+static void
+test_read_keys_with_rogue_akp(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    /* AKP key with a non-KEM algorithm (ML-DSA) claiming deriveKey. */
+    json_auto_t* rogue =
+        json_pack("{s:s,s:s,s:[s]}", "kty", "AKP", "alg", "ML-DSA-65",
+                  "key_ops", "deriveKey");
+    ASSERT(rogue);
+    char rogue_path[PATH_MAX];
+    snprintf(rogue_path, PATH_MAX, "%s/rogue_akp.jwk", newdir);
+    ASSERT(json_dump_file(rogue, rogue_path, 0) == 0);
+
+    /* AKP ML-KEM key with no use/key_ops at all: jose treats an
+     * unrestricted key as permitted for every operation when
+     * req = false, but /rec-kem recovers with req = true and refuses
+     * it. Such a key must not be advertised anywhere, so clients
+     * cannot bind to a key whose recovery would always fail. */
+    int have_unrestricted = 0;
+    json_auto_t* unrestricted = jwk_generate("ML-KEM-768");
+    if (unrestricted) {
+        json_object_del(unrestricted, "key_ops");
+        json_object_del(unrestricted, "use");
+        char unrestricted_path[PATH_MAX];
+        snprintf(unrestricted_path, PATH_MAX, "%s/unrestricted_akp.jwk",
+                 newdir);
+        ASSERT(json_dump_file(unrestricted, unrestricted_path, 0) == 0);
+        have_unrestricted = 1;
+    }
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count == (size_t)(2 + 1 + have_unrestricted));
+
+    size_t idx;
+    json_t* jwk;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        const char* kty = json_string_value(json_object_get(jwk, "kty"));
+        ASSERT_WITH_MSG(kty && strcmp(kty, "AKP") != 0,
+                        "AKP key leaked into the classical payload");
+    }
+    json_array_foreach(tki->m_sign, idx, jwk) {
+        const char* kty = json_string_value(json_object_get(jwk, "kty"));
+        ASSERT_WITH_MSG(kty && strcmp(kty, "AKP") != 0,
+                        "AKP key leaked into the signing set");
+    }
+    json_array_foreach(tki->m_kem_payload, idx, jwk) {
+        const char* alg = json_string_value(json_object_get(jwk, "alg"));
+        ASSERT_WITH_MSG(alg && strncmp(alg, "ML-KEM-", 7) == 0,
+                        "non-KEM AKP key leaked into the KEM payload");
+    }
+    /* No AKP key may be advertised: the ML-DSA one has no supported
+     * KEM algorithm and the unrestricted one fails the req = true
+     * deriveKey predicate that /rec-kem enforces. */
+    ASSERT(json_array_size(tki->m_kem_payload) == 0);
+    ASSERT(tki->m_has_pqc == 0);
+
+    /* The rogue keys must not break advertisement signing. */
+    json_auto_t* jws = jwk_sign(tki->m_payload, tki->m_sign);
+    ASSERT_WITH_MSG(jws, "rogue AKP keys broke advertisement signing");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* Counterpart of the rogue-key test: an AKP key with a supported
+ * ML-KEM algorithm, the right key_ops and a private member that
+ * works against the public one must be advertised in the KEM
+ * payload. The key is really generated -- the pairwise probe in
+ * jwk_valid_for_kem_exchange() refuses fabricated material -- and
+ * the test skips when jose cannot generate ML-KEM keys (builds
+ * without PQC support); the classification of such keys is also
+ * covered by test_read_keys_with_kem. */
+static void
+test_read_keys_with_advertised_akp(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    json_auto_t* kem = jwk_generate(KEM_ALG_768);
+    if (!kem) {
+        fprintf(stderr, "Skipping %s (not supported)\n", KEM_ALG_768);
+        remove_tempdir(newdir);
+        umask(old_umask);
+        return;
+    }
+    char kem_path[PATH_MAX];
+    snprintf(kem_path, PATH_MAX, "%s/kem.jwk", newdir);
+    ASSERT(json_dump_file(kem, kem_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count == 3);
+    ASSERT(tki->m_has_pqc == 1);
+    ASSERT(json_array_size(tki->m_kem_payload) == 1);
+    ASSERT(json_array_size(tki->m_payload) == 2);
+    ASSERT(json_array_size(tki->m_sign) == 1);
+
+    json_t* advertised = json_array_get(tki->m_kem_payload, 0);
+    ASSERT(advertised);
+    const char* alg = json_string_value(json_object_get(advertised, "alg"));
+    ASSERT_WITH_MSG(alg && strcmp(alg, KEM_ALG_768) == 0,
+                    "advertised alg = %s", alg);
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A public-only AKP key (e.g. the output of "jose jwk pub" restored
+ * into the key directory) must not be advertised, whatever its
+ * key_ops are: clients could bind to it, since encapsulation only
+ * needs the public part, but decapsulation could only ever fail. */
+static void
+test_read_keys_with_public_only_akp(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    json_auto_t* pubonly = json_pack(
+        "{s:s, s:s, s:s, s:[s]}",
+        "kty", "AKP",
+        "alg", KEM_ALG_768,
+        "pub", "ML-KEM-fabricated-public-material",
+        "key_ops", "deriveKey");
+    ASSERT(pubonly);
+    char pubonly_path[PATH_MAX];
+    snprintf(pubonly_path, PATH_MAX, "%s/pubonly.jwk", newdir);
+    ASSERT(json_dump_file(pubonly, pubonly_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT(tki);
+    ASSERT(tki->m_keys_count == 3);
+    ASSERT(json_array_size(tki->m_kem_payload) == 0);
+    ASSERT(tki->m_has_pqc == 0);
+
+    /* The predicate itself: NULL and public-only keys are rejected. */
+    ASSERT(jwk_valid_for_kem_exchange(NULL) == 0);
+    ASSERT(jwk_valid_for_kem_exchange(pubonly) == 0);
+
+    /* The classical advertisement must remain fully working. */
+    json_auto_t* jws = jwk_sign(tki->m_payload, tki->m_sign);
+    ASSERT_WITH_MSG(jws, "public-only AKP key broke advertisement signing");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A key store without signing keys cannot produce a signed
+ * advertisement: read_keys() must fail instead of advertising an
+ * unsigned payload. */
+static void
+test_read_keys_no_signing_keys(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki == NULL,
+                    "read_keys must fail when no signing keys exist");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A hand-edited public-only signing key -- "d" removed, key_ops
+ * kept, so unlike the output of "jose jwk pub" it still passes the
+ * permission checks -- must not be admitted as the active signer:
+ * nothing can produce a signature with it. With a complete deriving
+ * key in the store the healing trigger stays quiet, so the strict
+ * read fails and every advertisement or capability endpoint,
+ * /version included, answers 500 -- the broken-store signal --
+ * instead of /adv and /adv-kem answering 404 while /version keeps
+ * saying 200. The recovery endpoints are exempt: see
+ * test_read_keys_for_recovery_broken_signer. */
+static void
+test_read_keys_public_only_signer_fails(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* pub_only = jwk_generate("ES512");
+    ASSERT(pub_only);
+    json_object_del(pub_only, "d");
+    char pub_only_path[PATH_MAX];
+    snprintf(pub_only_path, PATH_MAX, "%s/pubonly.jwk", newdir);
+    ASSERT(json_dump_file(pub_only, pub_only_path, 0) == 0);
+
+    /* A complete deriving key keeps the healing trigger quiet, so
+     * the failure can only come from the missing usable signer. */
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki == NULL,
+                    "a store whose only signer cannot sign must fail "
+                    "read_keys");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* The same public-only signer next to a complete one: the store
+ * keeps serving, and the unusable key is neither used for signing
+ * nor advertised -- jose_jws_sig is all-or-nothing over m_sign, so
+ * admitting it would take /adv and /adv-kem down with it. */
+static void
+test_read_keys_public_only_signer_ignored(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* pub_only = jwk_generate("ES512");
+    ASSERT(pub_only);
+    json_object_del(pub_only, "d");
+    __attribute__((cleanup(cleanup_str))) char* pub_only_thp =
+        jwk_thumbprint(pub_only, "S256");
+    ASSERT(pub_only_thp);
+    char pub_only_path[PATH_MAX];
+    snprintf(pub_only_path, PATH_MAX, "%s/pubonly.jwk", newdir);
+    ASSERT(json_dump_file(pub_only, pub_only_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "a usable signer must keep the store alive");
+    ASSERT(tki->m_keys_count == 3);
+    ASSERT_WITH_MSG(json_array_size(tki->m_sign) == 1,
+                    "the public-only key must not be in the signing set");
+
+    /* Not advertised either: a client pinning it as a verify key
+     * could never verify an advertisement again. */
+    size_t idx;
+    json_t* jwk;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, pub_only_thp) != 0,
+                        "public-only signing key advertised in the payload");
+    }
+
+    /* The default advertisement is produced and verifies. */
+    json_auto_t* adv = find_jws(tki, NULL);
+    ASSERT_WITH_MSG(adv, "an unusable active signer took down /adv");
+    ASSERT(jose_jws_ver(NULL, adv, NULL, tki->m_sign, 1));
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* The recovery read: /rec and /rec-kem never sign, so a store whose
+ * signers are all unusable -- here a hand-edited public-only ES512
+ * key, "d" removed and key_ops kept, next to a healthy deriving key
+ * -- must still load for recovery while the strict read keeps
+ * failing: an operator restoring a broken signer from a backup must
+ * not take classical unlocking down for existing clients. A hybrid
+ * binding still cannot unlock in that state: the client fetches
+ * /adv-kem/<kem_kid>, which reads strictly, before /rec-kem. */
+static void
+test_read_keys_for_recovery_broken_signer(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* pub_only = jwk_generate("ES512");
+    ASSERT(pub_only);
+    json_object_del(pub_only, "d");
+    char pub_only_path[PATH_MAX];
+    snprintf(pub_only_path, PATH_MAX, "%s/pubonly.jwk", newdir);
+    ASSERT(json_dump_file(pub_only, pub_only_path, 0) == 0);
+
+    /* A complete deriving key keeps the healing trigger quiet, so
+     * the state can only be left by the missing usable signer. */
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/exc.jwk", newdir);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* strict =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(strict == NULL,
+                    "the strict read must keep failing without a usable signer");
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys_for_recovery(newdir);
+    ASSERT_WITH_MSG(tki,
+                    "recovery must tolerate a store without a usable signer");
+    ASSERT(json_array_size(tki->m_sign) == 0);
+
+    /* The deriving key is still resolvable and recoverable. */
+    json_t* jwk = find_jwk(tki, exc_thp);
+    ASSERT_WITH_MSG(jwk && jwk_valid_for_ecmr_recovery(jwk),
+                    "the deriving key must stay recoverable");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* Recovery resolves the thumbprint against rotated keys too and
+ * needs no advertised payload: a store whose only deriving key is
+ * rotated (hidden) and whose only signer is broken still serves /rec
+ * for the rotated key. */
+static void
+test_read_keys_for_recovery_rotated_deriving_key(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* pub_only = jwk_generate("ES512");
+    ASSERT(pub_only);
+    json_object_del(pub_only, "d");
+    char pub_only_path[PATH_MAX];
+    snprintf(pub_only_path, PATH_MAX, "%s/pubonly.jwk", newdir);
+    ASSERT(json_dump_file(pub_only, pub_only_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/.%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* strict =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(strict == NULL,
+                    "the strict read must keep failing: no usable signer, "
+                    "and no advertised deriving key");
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys_for_recovery(newdir);
+    ASSERT_WITH_MSG(tki,
+                    "recovery must tolerate a store without a usable signer");
+
+    /* Nothing is advertised and nothing can sign; the rotated
+     * deriving key is still resolvable and recoverable. */
+    ASSERT(json_array_size(tki->m_payload) == 0);
+    ASSERT(json_array_size(tki->m_sign) == 0);
+    json_t* jwk = find_jwk(tki, exc_thp);
+    ASSERT_WITH_MSG(jwk && jwk_valid_for_ecmr_recovery(jwk),
+                    "the rotated deriving key must stay recoverable");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A rotated store whose active deriving key broke -- here alg
+ * removed; a deleted or truncated file takes the same path, since
+ * load_keys skips what does not parse. The healing trigger counts
+ * the rotated key, so nothing regenerates, and the strict read must
+ * fail: the advertisement would hold no exchange key at all, and
+ * every new binding, classic and hybrid alike, would fail client
+ * side while the server looks healthy. The strict endpoints answer
+ * 500 instead, the broken-store signal, and the recovery read keeps
+ * serving the rotated key. */
+static void
+test_read_keys_rotated_store_broken_active_deriving_key(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    /* The deriving key a rotation leaves behind: healthy, hidden. */
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/.%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    /* The active deriving key, broken the way a restored backup or a
+     * truncated file can leave it. */
+    json_auto_t* noalg = jwk_generate("ECMR");
+    ASSERT(noalg);
+    json_object_del(noalg, "alg");
+    __attribute__((cleanup(cleanup_str))) char* noalg_thp =
+        jwk_thumbprint(noalg, "S256");
+    ASSERT(noalg_thp);
+    char noalg_path[PATH_MAX];
+    snprintf(noalg_path, PATH_MAX, "%s/%s.jwk", newdir, noalg_thp);
+    ASSERT(json_dump_file(noalg, noalg_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* strict =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(strict == NULL,
+                    "an advertisement without an exchange key must fail "
+                    "the strict read");
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys_for_recovery(newdir);
+    ASSERT_WITH_MSG(tki, "recovery must keep serving the rotated key");
+
+    /* Nothing healed: the signer and the broken key are still the
+     * only active keys. */
+    ASSERT_WITH_MSG(tki->m_keys_count == 2,
+                    "the healing trigger must stay quiet on a rotated "
+                    "store (%zu active keys)", tki->m_keys_count);
+    json_t* jwk = find_jwk(tki, exc_thp);
+    ASSERT_WITH_MSG(jwk && jwk_valid_for_ecmr_recovery(jwk),
+                    "the rotated deriving key must stay recoverable");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+static void
+test_find_by_thp_null(void)
+{
+    ASSERT(find_by_thp(NULL, "anything") == NULL);
+
+    __attribute__((cleanup(cleanup_str))) char *tmpdir = copy_fixture();
+    ASSERT(tmpdir);
+    __attribute__((cleanup(cleanup_tang_keys_info)))
+        struct tang_keys_info *tki = read_keys(tmpdir);
+    ASSERT(tki);
+
+    ASSERT(find_by_thp(tki, "nonexistent-thumbprint") == NULL);
+
+    remove_tempdir(tmpdir);
 }
 
 static void
@@ -308,6 +1921,37 @@ run_tests(void)
     test_jwk_generate();
     test_is_hash();
     test_create_new_keys();
+    test_cleanup_null();
+    test_jwk_sign_null_inputs();
+    test_jwk_sign_no_signing_key();
+    test_read_keys_with_kem();
+    test_create_new_keys_kem_variants();
+    test_jwk_thumbprint_edge_cases();
+    test_jwk_thumbprint_missing_members();
+    test_prepare_payload_and_sign_null();
+    test_find_by_thp_null();
+    test_read_keys_with_rogue_akp();
+    test_read_keys_with_advertised_akp();
+    test_read_keys_with_public_only_akp();
+    test_read_keys_partial_store_regenerates();
+    test_read_keys_concurrent_healing();
+    test_read_keys_public_only_exc_not_advertised();
+    test_read_keys_public_only_exc_heals();
+    test_read_keys_no_signing_keys();
+    test_read_keys_public_only_signer_fails();
+    test_read_keys_public_only_signer_ignored();
+    test_read_keys_for_recovery_broken_signer();
+    test_read_keys_for_recovery_rotated_deriving_key();
+    test_read_keys_rotated_store_broken_active_deriving_key();
+    test_read_keys_alg_removed_exc_not_advertised();
+    test_read_keys_alg_removed_exc_heals();
+    test_read_keys_signer_looking_exc_not_advertised();
+    test_read_keys_mismatched_d_exc_not_advertised();
+    test_read_keys_corrupt_d_exc_heals();
+    test_is_valid_kem_alg();
+    test_create_new_keys_save_failure();
+    test_create_new_keys_rollback();
+    test_create_new_keys_rollback_complete_file();
 }
 
 int main(int argc, char** argv)

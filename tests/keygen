@@ -1,0 +1,160 @@
+#!/bin/sh -ex
+# vim: set tabstop=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
+#
+# Copyright (c) 2026 Red Hat, Inc.
+# Author: Sergio Arroutbi <sarroutbi@redhat.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+. helpers
+
+trap 'on_exit' EXIT
+TMP=$(mktemp -d)
+export TMP
+mkdir -p "${TMP}/db"
+
+# Hybrid exchange keys handled by tangd-keygen. They pair with the
+# classical ECMR key to form the hybrid key set. The variant list is
+# single-sourced from src/kem_alg.h (see tests/helpers).
+count_alg_keys () {
+    _n=0
+    for _f in "${1}"/*.jwk; do
+        [ -f "${_f}" ] || continue
+        # Whitespace-insensitive: the JWK may be pretty-printed.
+        if jose fmt -j "${_f}" -Og alg -Sq "${2}" -E >/dev/null 2>&1; then
+            _n=$((_n + 1))
+        fi
+    done
+    printf '%s\n' "${_n}"
+}
+
+# Number of keys of the given algorithm the daemon would serve,
+# counted with the real predicate tangd-keygen skips on: sourced from
+# the tangd-utils.sh next to the tangd-keygen under test, in a
+# subshell so its variables do not leak into the test.
+servable_kem_count () {
+    (
+        . "$(dirname -- "$(command -v tangd-keygen)")/tangd-utils.sh"
+        _n=0
+        for _f in "${1}"/*.jwk; do
+            [ -f "${_f}" ] || continue
+            jose fmt -j "${_f}" -Og alg -Sq "${2}" -E >/dev/null 2>&1 \
+                || continue
+            if jwk_is_servable_kem "${_f}"; then
+                _n=$((_n + 1))
+            fi
+        done
+        printf '%s\n' "${_n}"
+    )
+}
+
+# The scripts follow the tangd build, not only the installed jose: a
+# -Dpqc=disabled tangd hides the KEM endpoints, so tangd-keygen leaves
+# every ML-KEM variant out even when jose supports it.
+check_hybrid_keys () {
+    _dir="${1}"
+    for alg in ${KEM_ALGS}; do
+        n=$(count_alg_keys "${_dir}" "${alg}")
+        if jose_supports_alg "${alg}" && build_has_pqc; then
+            [ "${n}" -eq 1 ]
+        else
+            [ "${n}" -eq 0 ]
+        fi
+    done
+}
+
+# Basic generation with explicit file names.
+tangd-keygen "${TMP}/db" sig exc
+[ -r "${TMP}/db/sig.jwk" ]
+[ -r "${TMP}/db/exc.jwk" ]
+valid_key_perm "${TMP}/db/sig.jwk"
+valid_key_perm "${TMP}/db/exc.jwk"
+
+jose fmt --json "${TMP}/db/sig.jwk" -Og alg -Sq ES512 -E
+jose fmt --json "${TMP}/db/exc.jwk" -Og alg -Sq ECMR -E
+
+# Hybrid keys: one key per supported ML-KEM algorithm, none for the
+# unsupported ones, all with proper permissions.
+check_hybrid_keys "${TMP}/db"
+for f in "${TMP}/db"/*.jwk; do
+    valid_key_perm "${f}"
+done
+
+# Re-running tangd-keygen must not duplicate ML-KEM keys. Classical keys
+# are regenerated (they get new thumbprints), ML-KEM keys are skipped as
+# one key of each algorithm already exists.
+tangd-keygen "${TMP}/db"
+check_hybrid_keys "${TMP}/db"
+for f in "${TMP}/db"/*.jwk; do
+    valid_key_perm "${f}"
+done
+
+# A pretty-printed JWK ("alg": "..." with spaces) must still be
+# recognized as an existing key of that algorithm: tangd loads and
+# advertises it, so tangd-keygen must not create a duplicate.
+for f in "${TMP}/db"/*.jwk; do
+    alg=$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null) || continue
+    case "${alg}" in
+    ML-KEM-*) sed -i 's/:/: /g' "${f}" ;;
+    esac
+done
+tangd-keygen "${TMP}/db"
+check_hybrid_keys "${TMP}/db"
+
+# The generated ML-KEM keys must be valid JWKs usable for key derivation.
+for f in "${TMP}/db"/*.jwk; do
+    alg=$(jose fmt --json "${f}" -Og alg -u-)
+    case "${alg}" in
+    ML-KEM-*)
+        jose fmt --json "${f}" -Og kty -Sq AKP -E
+        jose jwk use -i "${f}" -r -u deriveKey -o /dev/null
+        ;;
+    esac
+done
+
+# An ML-KEM key the daemon cannot serve -- here a public-only one, the
+# shape "jose jwk pub" output restored into a store leaves -- must not
+# satisfy the skip predicate: tangd-keygen treats the variant as
+# missing and generates a fresh key, or the store answers 404 for the
+# variant while healing stays quiet (it counts ECMR-shape keys only).
+if build_has_pqc && jose_supports_alg ML-KEM-768; then
+    mkdir -p "${TMP}/db-broken"
+
+    # The unusable key: complete public half, no private half.
+    jose jwk gen -i '{"alg":"ML-KEM-768"}' -o "${TMP}/kem768.json"
+    jose jwk pub -i "${TMP}/kem768.json" -o "${TMP}/db-broken/broken.jwk"
+    chmod 0440 "${TMP}/db-broken/broken.jwk"
+
+    tangd-keygen "${TMP}/db-broken" sig exc
+
+    # The variant was not satisfied by the unusable key: a replacement
+    # was generated next to it, which is left in place, like the
+    # hidden keys a rotation leaves behind.
+    [ "$(count_alg_keys "${TMP}/db-broken" ML-KEM-768)" -eq 2 ]
+    [ "$(servable_kem_count "${TMP}/db-broken" ML-KEM-768)" -eq 1 ]
+    for f in "${TMP}/db-broken"/*.jwk; do
+        valid_key_perm "${f}"
+    done
+
+    # Re-running is stable: the servable key satisfies the skip
+    # predicate now, so no further duplicate appears. (No explicit
+    # names, like the classical re-run above: a named key is written
+    # once, read-only.)
+    tangd-keygen "${TMP}/db-broken"
+    [ "$(count_alg_keys "${TMP}/db-broken" ML-KEM-768)" -eq 2 ]
+    [ "$(servable_kem_count "${TMP}/db-broken" ML-KEM-768)" -eq 1 ]
+fi
+
+echo "tangd-keygen hybrid key generation test passed" >&2

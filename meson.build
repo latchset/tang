@@ -1,5 +1,5 @@
 project('tang', 'c',
-  version: '16',
+  version: '17',
   license: 'GPL3+',
   default_options: [
     'c_std=c99',

@@ -107,7 +107,7 @@ done
 for f in "${TMP}/db"/*.jwk; do
     alg=$(jose fmt -j "${f}" -Og alg -u- 2>/dev/null) || continue
     case "${alg}" in
-    ML-KEM-*) sed -i 's/:/: /g' "${f}" ;;
+    ML-KEM-*) sed -i.bak 's/:/: /g' "${f}" && rm -f "${f}.bak" ;;
     esac
 done
 tangd-keygen "${TMP}/db"

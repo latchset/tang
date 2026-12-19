@@ -24,6 +24,10 @@
 #define ARRAY_COUNT(arr) (sizeof(arr)/sizeof(0[arr]))
 #define MAX_BUF_LEN 2048
 
+/* Always aborts: ASSERT()/ASSERT_WITH_MSG() rely on the noreturn
+ * semantics to give the compiler the post-assertion guarantees
+ * (e.g., a checked pointer is non-NULL) that flow analysis needs. */
+__attribute__((noreturn))
 void
 assert_func(const char* /* filename */,
             int /* line number */,

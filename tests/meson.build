@@ -3,7 +3,7 @@ incdir = include_directories(
 )
 
 test_data = configuration_data()
-test_data.set('testjwkdir', join_paths(meson.source_root(), 'tests','keys'))
+test_data.set('testjwkdir', join_paths(meson.project_source_root(), 'tests','keys'))
 
 test_keys_c = configure_file(
   input: 'test-keys.c.in',
@@ -80,10 +80,10 @@ socat = find_program(
 
 env = environment()
 env.prepend('PATH',
-  join_paths(meson.source_root(), 'src'),
-  join_paths(meson.build_root(), 'src'),
-  join_paths(meson.source_root(), 'tests'),
-  join_paths(meson.build_root(), 'tests'),
+  join_paths(meson.project_source_root(), 'src'),
+  join_paths(meson.project_build_root(), 'src'),
+  join_paths(meson.project_source_root(), 'tests'),
+  join_paths(meson.project_build_root(), 'tests'),
   separator: ':'
 )
 

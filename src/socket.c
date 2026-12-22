@@ -81,15 +81,6 @@ static int listen_port(socket_list **slist, int port)
 			continue;
 		}
 
-		if (ptr->ai_family == AF_INET)
-			fprintf(stderr, "Listening on %s:%d\n", inet_ntop(ptr->ai_family,
-				&((struct sockaddr_in*)ptr->ai_addr)->sin_addr, strip,
-				sizeof(strip)), port);
-		else if (ptr->ai_family == AF_INET6)
-			fprintf(stderr, "Listening on [%s]:%d\n", inet_ntop(ptr->ai_family,
-				&((struct sockaddr_in6*)ptr->ai_addr)->sin6_addr, strip,
-				sizeof(strip)), port);
-
 #if defined(IPV6_V6ONLY)
 		if (ptr->ai_family == AF_INET6) {
 			y = 1;
@@ -109,9 +100,20 @@ static int listen_port(socket_list **slist, int port)
 		}
 
 		if (bind(s, ptr->ai_addr, ptr->ai_addrlen) < 0) {
+			int bind_errno = errno;
+
 			perror("bind() failed");
 			close(s);
-			continue;
+			/* A family the host cannot serve (no IPv6, no IPv4
+			 * address) is skipped. Anything else -- above all
+			 * EADDRINUSE -- is fatal: carrying on would leave
+			 * tangd serving only the other family, unreachable
+			 * for every client that resolves to this one. */
+			if (bind_errno == EAFNOSUPPORT ||
+			    bind_errno == EADDRNOTAVAIL)
+				continue;
+			r = -1;
+			goto cleanup;
 		}
 
 		if (listen(s, 1024) < 0) {
@@ -120,6 +122,16 @@ static int listen_port(socket_list **slist, int port)
 			r = -1;
 			goto cleanup;
 		}
+
+		/* Report the address only once it is actually listening. */
+		if (ptr->ai_family == AF_INET)
+			fprintf(stderr, "Listening on %s:%d\n", inet_ntop(ptr->ai_family,
+				&((struct sockaddr_in*)ptr->ai_addr)->sin_addr, strip,
+				sizeof(strip)), port);
+		else if (ptr->ai_family == AF_INET6)
+			fprintf(stderr, "Listening on [%s]:%d\n", inet_ntop(ptr->ai_family,
+				&((struct sockaddr_in6*)ptr->ai_addr)->sin6_addr, strip,
+				sizeof(strip)), port);
 
 		lm = calloc(1, sizeof(socket_list));
 		if (lm == NULL) {

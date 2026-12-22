@@ -59,7 +59,9 @@ old_exc_thp=$(jose jwk thp -i "${TMP}/db/exc.jwk")
 # and advertises it normally, so the rotation logic must still detect
 # its algorithm and treat the variant as previously advertised.
 if jose_supports_alg ML-KEM-768 && build_has_pqc; then
-    sed -i 's/:/: /g' "$(alg_keys "${TMP}/db" ML-KEM-768)"
+    _f="$(alg_keys "${TMP}/db" ML-KEM-768)"
+    sed -i.bak 's/:/: /g' "${_f}" && rm -f "${_f}.bak"
+    unset _f
 fi
 
 # Thumbprints of the ML-KEM keys before rotation.

@@ -183,6 +183,15 @@ static void handle_child(int sig)
 	while ((waitpid(-1, &status, WNOHANG)) > 0);
 }
 
+/*
+ * The default action of these signals does not apply to PID 1, so without
+ * a handler tangd cannot be stopped cleanly in a container.
+ */
+static void handle_term(int sig)
+{
+	_exit(EXIT_SUCCESS);
+}
+
 int run_service(const char *jwkdir, int port, process_request_func pfunc)
 {
 	socket_list *slist, *ptr;
@@ -197,6 +206,10 @@ int run_service(const char *jwkdir, int port, process_request_func pfunc)
 	sigemptyset (&new_action.sa_mask);
 	new_action.sa_flags = 0;
 	sigaction(SIGCHLD, &new_action, NULL);
+
+	new_action.sa_handler = handle_term;
+	sigaction(SIGTERM, &new_action, NULL);
+	sigaction(SIGINT, &new_action, NULL);
 
 	r = listen_port(&slist, port);
 	if (r < 0) {

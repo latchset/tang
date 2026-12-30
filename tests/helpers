@@ -26,15 +26,20 @@ ver() {
     jose jws ver -i- -k "${1}"
 }
 
+# Pick a port below every system's ephemeral (client-side) range --
+# Linux 32768-60999, FreeBSD 10000-65535 and macOS 49152-65535 by
+# default -- so the outgoing connections of tests running in parallel
+# cannot already hold it. Tests add up to +4 to the result, so stay
+# clear of 10000 with that margin too.
 random_port() {
     if [ -n "${TANG_BSD}" ]; then
-        jot -r 1 1024 65536
+        jot -r 1 1024 9990
     else
         if test -f /dev/urandom;
         then
-            shuf -i 1024-65535 -n 1 --random-file=/dev/urandom
+            shuf -i 1024-9990 -n 1 --random-file=/dev/urandom
         else
-            shuf -i 1024-65535 -n 1
+            shuf -i 1024-9990 -n 1
         fi
     fi
 }
@@ -48,6 +53,10 @@ check_if_port_listening() {
     fi
 }
 
+# Wait until the server started in the background (PID) listens on
+# the port. A server that cannot bind the port exits, so fail as soon
+# as it is gone rather than mistaking another process's socket on the
+# same port number for ours.
 wait_for_port()
 {
     local port="${1}"
@@ -55,6 +64,10 @@ wait_for_port()
 
     local i=0
     while [ "${i}" -lt 90 ]; do
+        if [ -n "${PID}" ] && ! kill -0 "${PID}" 2>/dev/null; then
+            echo "server (pid ${PID}) exited before listening on port ${port}" >&2
+            return 1
+        fi
         check_if_port_listening "${port}" && return 0
         i=$((i + 1))
         echo "try ${i}: waiting for port" >&2

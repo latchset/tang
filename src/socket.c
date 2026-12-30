@@ -149,6 +149,38 @@ static int listen_port(socket_list **slist, int port)
 	return r;
 }
 
+/* Same variable systemd sets for a per-connection service; http.c logs it. */
+static void set_remote_addr(int fd)
+{
+	struct sockaddr_storage peer;
+	socklen_t len = sizeof(peer);
+	char addr[INET6_ADDRSTRLEN];
+	const void *src = NULL;
+
+	if (getpeername(fd, (struct sockaddr *)&peer, &len) < 0) {
+		fprintf(stderr, "getpeername() failed: %m\n");
+		return;
+	}
+
+	if (peer.ss_family == AF_INET)
+		src = &((struct sockaddr_in *)&peer)->sin_addr;
+	else if (peer.ss_family == AF_INET6)
+		src = &((struct sockaddr_in6 *)&peer)->sin6_addr;
+	else {
+	    fprintf(stderr, "getpeername: unsupported family %d\n", peer.ss_family);
+		return;
+	}
+
+	if (inet_ntop(peer.ss_family, src, addr, sizeof(addr)) == NULL) {
+		fprintf(stderr, "inet_ntop() failed: %m\n");
+		return;
+	}
+
+	if (setenv("REMOTE_ADDR", addr, 1) < 0) {
+		fprintf(stderr, "setenv(REMOTE_ADDR) failed: %m\n");
+	}
+}
+
 static void spawn_process(int fd, const char *jwkdir,
 			  process_request_func pfunc,
 			  socket_list *slist)
@@ -163,6 +195,7 @@ static void spawn_process(int fd, const char *jwkdir,
 		for (ptr = slist; ptr != NULL; ptr = ptr->next) {
 			close(ptr->s);
 		}
+		set_remote_addr(fd);
 		/* Ensure that both stdout and stdin are set */
 		if (dup2(fd, STDOUT_FILENO) < 0) {
 			perror("dup2");
@@ -188,6 +221,26 @@ static void handle_child(int sig)
 	while ((waitpid(-1, &status, WNOHANG)) > 0);
 }
 
+/*
+ * SIGTERM and SIGINT are requests to stop. A handler is needed because the
+ * kernel does not apply their default action to PID 1, and in a container
+ * tangd usually is PID 1.
+ *
+ * The exit status is 0 on purpose, not 128 + sig. That number is how a shell
+ * reports a child killed by a signal. For the parent of a process that calls
+ * _exit(143) there was no signal, only an exit with an error: systemd, for
+ * example, accepts death by SIGTERM as a clean stop, but marks the unit as
+ * failed on status 143. Nothing failed here: tangd did what it was asked to
+ * do and has no state to save. Real failures keep a non-zero status.
+ *
+ * _exit() and not exit(): only the first is safe in a signal handler.
+ */
+static void handle_term(int sig)
+{
+	(void)sig;
+	_exit(EXIT_SUCCESS);
+}
+
 int run_service(const char *jwkdir, int port, process_request_func pfunc)
 {
 	socket_list *slist, *ptr;
@@ -202,6 +255,12 @@ int run_service(const char *jwkdir, int port, process_request_func pfunc)
 	sigemptyset (&new_action.sa_mask);
 	new_action.sa_flags = 0;
 	sigaction(SIGCHLD, &new_action, NULL);
+
+	new_action.sa_handler = handle_term;
+	sigemptyset(&new_action.sa_mask);
+	new_action.sa_flags = 0;
+	sigaction(SIGTERM, &new_action, NULL);
+	sigaction(SIGINT, &new_action, NULL);
 
 	r = listen_port(&slist, port);
 	if (r < 0) {

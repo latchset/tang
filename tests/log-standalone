@@ -29,4 +29,7 @@ export PID=$!
 wait_for_port "${PORT}"
 
 fetch /adv >/dev/null
-grep "^127\.0\.0\.1 GET /adv => 200" "${TMP}/log"
+if ! grep -Eq "^(127\\.0\\.0\\.1|::1|::ffff:127\\.0\\.0\\.1) GET /adv => 200" "${TMP}/log"; then
+    cat "${TMP}/log" >&2
+    exit 1
+fi

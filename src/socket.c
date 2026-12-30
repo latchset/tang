@@ -34,6 +34,9 @@
 
 #define MAX(x,y) ((x)>(y)?(x):(y))
 
+/* A connection may last this many seconds, then its process is killed. */
+#define CLIENT_TIMEOUT 30
+
 typedef struct socket_list {
 	int s;
 	int family;
@@ -155,6 +158,8 @@ static void spawn_process(int fd, const char *jwkdir,
 
 	pid = fork();
 	if (pid == 0) { /* child */
+		/* The default action of SIGALRM ends the process. */
+		alarm(CLIENT_TIMEOUT);
 		for (ptr = slist; ptr != NULL; ptr = ptr->next) {
 			close(ptr->s);
 		}

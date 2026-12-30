@@ -110,6 +110,7 @@ test('rec-standalone-endpoint', find_program('rec-standalone-endpoint'), env: en
 test('rec-broken-signer', find_program('rec-broken-signer'), env: env, timeout: 360)
 test('rec-socat', find_program('rec-socat'), env: env, timeout: 360)
 test('rec-socat-endpoint', find_program('rec-socat-endpoint'), env: env, timeout: 360)
+test('timeout-standalone', find_program('timeout-standalone'), env: env, timeout: 360)
 test('test-keys', test_keys, env: env, timeout: 360)
 test('test-pqc-noop', test_pqc_noop, env: env, timeout: 360)
 test('keygen', find_program('keygen'), env: env, timeout: 360)

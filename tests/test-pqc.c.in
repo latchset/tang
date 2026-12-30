@@ -20,6 +20,7 @@
 #include "http.h"
 #undef http_reply
 
+#include <limits.h>
 #include <stdarg.h>
 #include <unistd.h>
 #include <sys/time.h>

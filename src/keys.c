@@ -18,9 +18,9 @@
  */
 
 #include <sys/stat.h>
-#include <sys/file.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
@@ -826,7 +826,14 @@ needs_new_keys(const struct tang_keys_info* tki)
 
 /* Take the exclusive healing lock on the key directory, creating the
  * lock file when the store is healed for the first time. Returns the
- * locked file descriptor, or -1 when the lock cannot be taken. */
+ * locked file descriptor, or -1 when the lock cannot be taken.
+ *
+ * Uses a POSIX fcntl() record lock covering the whole file rather
+ * than flock(), for portability across Linux, FreeBSD and macOS.
+ * fcntl() locks belong to the process, not the descriptor: closing
+ * ANY descriptor this process holds on the lock file releases the
+ * lock, so the lock file must not be opened anywhere else while the
+ * lock is held. Release it by closing the returned descriptor. */
 static int
 lock_healing(const char* jwkdir)
 {
@@ -837,12 +844,25 @@ lock_healing(const char* jwkdir)
         return -1;
     }
 
+    /* O_RDWR is required: F_WRLCK needs a descriptor open for writing. */
     int fd = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         fprintf(stderr, "Unable to open the healing lock (%s): %s\n",
                 lockpath, strerror(errno));
         return -1;
     }
+
+    /* Whole-file write lock: l_start = 0 and l_len = 0 cover from the
+     * start of the file to its end, however large it grows. Designated
+     * initializers zero the remaining fields; struct flock's layout and
+     * extra members (e.g. l_sysid on FreeBSD) differ between systems,
+     * so never initialize it positionally. */
+    struct flock fl = {
+        .l_type   = F_WRLCK,
+        .l_whence = SEEK_SET,
+        .l_start  = 0,
+        .l_len    = 0,
+    };
 
     /* Exclusive and blocking: the queued processes are connection
      * handlers whose only reason to be here is the broken store --
@@ -852,7 +872,7 @@ lock_healing(const char* jwkdir)
      * create_new_keys() while another process still holds the lock,
      * re-introducing the concurrent key proliferation the lock
      * exists to prevent. */
-    while (flock(fd, LOCK_EX) == -1) {
+    while (fcntl(fd, F_SETLKW, &fl) == -1) {
         if (errno != EINTR) {
             fprintf(stderr, "Unable to lock the healing lock (%s): %s\n",
                     lockpath, strerror(errno));

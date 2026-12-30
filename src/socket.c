@@ -216,6 +216,26 @@ static void handle_child(int sig)
 	while ((waitpid(-1, &status, WNOHANG)) > 0);
 }
 
+/*
+ * SIGTERM and SIGINT are requests to stop. A handler is needed because the
+ * kernel does not apply their default action to PID 1, and in a container
+ * tangd usually is PID 1.
+ *
+ * The exit status is 0 on purpose, not 128 + sig. That number is how a shell
+ * reports a child killed by a signal. For the parent of a process that calls
+ * _exit(143) there was no signal, only an exit with an error: systemd, for
+ * example, accepts death by SIGTERM as a clean stop, but marks the unit as
+ * failed on status 143. Nothing failed here: tangd did what it was asked to
+ * do and has no state to save. Real failures keep a non-zero status.
+ *
+ * _exit() and not exit(): only the first is safe in a signal handler.
+ */
+static void handle_term(int sig)
+{
+	(void)sig;
+	_exit(EXIT_SUCCESS);
+}
+
 int run_service(const char *jwkdir, int port, process_request_func pfunc)
 {
 	socket_list *slist, *ptr;
@@ -230,6 +250,12 @@ int run_service(const char *jwkdir, int port, process_request_func pfunc)
 	sigemptyset (&new_action.sa_mask);
 	new_action.sa_flags = 0;
 	sigaction(SIGCHLD, &new_action, NULL);
+
+	new_action.sa_handler = handle_term;
+	sigemptyset(&new_action.sa_mask);
+	new_action.sa_flags = 0;
+	sigaction(SIGTERM, &new_action, NULL);
+	sigaction(SIGINT, &new_action, NULL);
 
 	r = listen_port(&slist, port);
 	if (r < 0) {

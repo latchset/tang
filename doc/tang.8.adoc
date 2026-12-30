@@ -71,6 +71,10 @@ be changed with the *-p* option.
 
     tang -l -p 9090
 
+In standalone mode a connection may last at most 30 seconds in total, then the
+server closes it. A client that needs more time has to connect again. The limit
+does not apply to systemd socket activation.
+
 == ENDPOINT
 
 The Tang server can be provided an endpoint. This endpoint will act as a prefix

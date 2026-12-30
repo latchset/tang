@@ -29,11 +29,15 @@ export PID=$!
 wait_for_port "${PORT}"
 
 # The request promises a body that never comes. The server has to close the
-# connection (curl exit status 52) before curl gives up (28).
+# connection before curl gives up (28). curl reports that as an empty reply
+# (52) or as a receive error (56).
 ret=0
-curl -sg -m 60 -H "Content-Length: 100" -d "{" \
+curl -sg -m 60 -X POST -H "Content-Length: 100" -d "{" \
     "http://127.0.0.1:${PORT}/rec/x" || ret=$?
-[ "${ret}" -eq 52 ]
+case "${ret}" in
+52|56) ;;
+*) die "expected curl exit status 52 or 56, got ${ret}" ;;
+esac
 
 # The server itself still works.
 fetch /adv >/dev/null

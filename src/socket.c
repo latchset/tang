@@ -170,11 +170,11 @@ static void set_remote_addr(int fd)
 
 	if (inet_ntop(peer.ss_family, src, addr, sizeof(addr)) == NULL) {
 		fprintf(stderr, "inet_ntop() failed: %m\n");
-        return;
-    }
+		return;
+	}
 
-    if (setenv("REMOTE_ADDR", addr, 1) < 0) {
-        fprintf(stderr, "setenv(REMOTE_ADDR) failed: %m\n");
+	if (setenv("REMOTE_ADDR", addr, 1) < 0) {
+		fprintf(stderr, "setenv(REMOTE_ADDR) failed: %m\n");
 	}
 }
 

@@ -24,11 +24,16 @@ mkdir -p "${TMP}/db"
 tangd-keygen "${TMP}/db" sig exc
 
 export PORT=$(random_port)
-start_standalone_server "${PORT}"
-export PID=$!
-wait_for_port "${PORT}"
 
-# The handler exits with 0, the default action would give 143.
-kill -TERM "${PID}"
-wait "${PID}"
-export PID=
+# A requested stop is not a failure, the exit status has to be 0.
+for sig in TERM INT; do
+    start_standalone_server "${PORT}"
+    export PID=$!
+    wait_for_port "${PORT}"
+
+    kill -"${sig}" "${PID}"
+    ret=0
+    wait "${PID}" || ret=$?
+    export PID=
+    [ "${ret}" -eq 0 ] || die "SIG${sig}: expected exit status 0, got ${ret}"
+done

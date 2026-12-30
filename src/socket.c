@@ -146,6 +146,38 @@ static int listen_port(socket_list **slist, int port)
 	return r;
 }
 
+/* Same variable systemd sets for a per-connection service; http.c logs it. */
+static void set_remote_addr(int fd)
+{
+	struct sockaddr_storage peer;
+	socklen_t len = sizeof(peer);
+	char addr[INET6_ADDRSTRLEN];
+	const void *src = NULL;
+
+	if (getpeername(fd, (struct sockaddr *)&peer, &len) < 0) {
+		fprintf(stderr, "getpeername() failed: %m\n");
+		return;
+	}
+
+	if (peer.ss_family == AF_INET)
+		src = &((struct sockaddr_in *)&peer)->sin_addr;
+	else if (peer.ss_family == AF_INET6)
+		src = &((struct sockaddr_in6 *)&peer)->sin6_addr;
+	else {
+	    fprintf(stderr, "getpeername: unsupported family %d\n", peer.ss_family);
+		return;
+	}
+
+	if (inet_ntop(peer.ss_family, src, addr, sizeof(addr)) == NULL) {
+		fprintf(stderr, "inet_ntop() failed: %m\n");
+		return;
+	}
+
+	if (setenv("REMOTE_ADDR", addr, 1) < 0) {
+		fprintf(stderr, "setenv(REMOTE_ADDR) failed: %m\n");
+	}
+}
+
 static void spawn_process(int fd, const char *jwkdir,
 			  process_request_func pfunc,
 			  socket_list *slist)
@@ -158,6 +190,7 @@ static void spawn_process(int fd, const char *jwkdir,
 		for (ptr = slist; ptr != NULL; ptr = ptr->next) {
 			close(ptr->s);
 		}
+		set_remote_addr(fd);
 		/* Ensure that both stdout and stdin are set */
 		if (dup2(fd, STDOUT_FILENO) < 0) {
 			perror("dup2");

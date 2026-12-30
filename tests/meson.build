@@ -103,6 +103,8 @@ env.set('TANG_HAS_PQC', has_pqc ? '1' : '0')
 
 test('adv-standalone', find_program('adv-standalone'), env: env, timeout: 360)
 test('adv-standalone-endpoint', find_program('adv-standalone-endpoint'), env: env, timeout: 360)
+test('log-standalone', find_program('log-standalone'), env: env, timeout: 360)
+test('log-standalone-ipv6', find_program('log-standalone-ipv6'), env: env, timeout: 360)
 test('adv-socat', find_program('adv-socat'), env: env, timeout: 360)
 test('adv-socat-endpoint', find_program('adv-socat-endpoint'), env: env, timeout: 360)
 test('rec-standalone', find_program('rec-standalone'), env: env, timeout: 360)

@@ -34,6 +34,13 @@
 
 #define MAX(x,y) ((x)>(y)?(x):(y))
 
+/*
+ * A connection may last this many seconds in total, then its process is
+ * killed. This is not an idle timeout: that would start again on each read,
+ * and a client that sends a byte from time to time could stay forever.
+ */
+#define CLIENT_TIMEOUT 30
+
 typedef struct socket_list {
 	int s;
 	int family;
@@ -178,6 +185,24 @@ static void set_remote_addr(int fd)
 	}
 }
 
+/*
+ * The handlers of the server are not for its children. SIGALRM is here
+ * because an ignored signal stays ignored after exec: if tangd is started
+ * that way, alarm() would do nothing.
+ */
+static void reset_signals(void)
+{
+	struct sigaction action;
+
+	memset(&action, 0, sizeof(action));
+	action.sa_handler = SIG_DFL;
+	sigemptyset(&action.sa_mask);
+	sigaction(SIGCHLD, &action, NULL);
+	sigaction(SIGTERM, &action, NULL);
+	sigaction(SIGINT, &action, NULL);
+	sigaction(SIGALRM, &action, NULL);
+}
+
 static void spawn_process(int fd, const char *jwkdir,
 			  process_request_func pfunc,
 			  socket_list *slist)
@@ -187,6 +212,7 @@ static void spawn_process(int fd, const char *jwkdir,
 
 	pid = fork();
 	if (pid == 0) { /* child */
+		reset_signals();
 		for (ptr = slist; ptr != NULL; ptr = ptr->next) {
 			close(ptr->s);
 		}
@@ -194,13 +220,15 @@ static void spawn_process(int fd, const char *jwkdir,
 		/* Ensure that both stdout and stdin are set */
 		if (dup2(fd, STDOUT_FILENO) < 0) {
 			perror("dup2");
-			close(fd);
-			return;
+			/* Not return: the caller is the accept loop. */
+			exit(EXIT_FAILURE);
 		}
 
 		close(fd);
 
+		alarm(CLIENT_TIMEOUT);
 		pfunc(jwkdir, STDOUT_FILENO);
+		alarm(0);
 		free_socket_list(slist);
 		exit(0);
 	} else if (pid == -1) {
